@@ -1,0 +1,2320 @@
+diff --git a/submodules/LinkLens/BUILD b/submodules/LinkLens/BUILD
+new file mode 100644
+index 00000000..8ffad062
+--- /dev/null
++++ b/submodules/LinkLens/BUILD
+@@ -0,0 +1,33 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library", "swift_test")
++
++swift_library(
++    name = "LinkLens",
++    module_name = "LinkLens",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/UrlWhitelist",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
++
++# Host (macOS) test: the module needs nothing but Foundation and UrlWhitelist.
++# Run with `./build-input/bazel-9.2.0-darwin-arm64 test //submodules/LinkLens:LinkLensTests`.
++swift_test(
++    name = "LinkLensTests",
++    srcs = [
++        "Tests/LinkLensTests.swift",
++    ],
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        ":LinkLens",
++    ],
++)
+diff --git a/submodules/LinkLens/Sources/LinkLens.swift b/submodules/LinkLens/Sources/LinkLens.swift
+new file mode 100644
+index 00000000..1c12de42
+--- /dev/null
++++ b/submodules/LinkLens/Sources/LinkLens.swift
+@@ -0,0 +1,639 @@
++import Foundation
++import UrlWhitelist
++
++/// Link Lens looks at the address a link really opens and tells, in plain words, whether it is trying to look like
++/// something it is not: a lookalike of a well-known site, letters from another alphabet, a misspelling, a famous name
++/// in front of an unknown site, a hidden login part, a shortener that hides the destination.
++///
++/// Everything happens on the device, from the address alone. Nothing is sent anywhere.
++public struct LinkLensReport: Equatable {
++    public enum Verdict: Int, Comparable {
++        /// Nothing suspicious was found.
++        case clear = 0
++        /// Worth a look before opening.
++        case caution = 1
++        /// Very likely made to deceive.
++        case danger = 2
++
++        public static func < (lhs: Verdict, rhs: Verdict) -> Bool {
++            return lhs.rawValue < rhs.rawValue
++        }
++    }
++
++    public enum Finding: Equatable {
++        /// The address is drawn with letters that make it read as a well-known site (telegrаm.org with a Cyrillic а,
++        /// teIegram.org with a capital I, telegrarn.org with "rn").
++        case impersonation(brand: String)
++        /// One letter away from a well-known site (telegarm.org, telegam.org).
++        case misspelling(brand: String, likely: Bool)
++        /// A well-known address is put in front of another site (telegram.org.verify-login.ru).
++        case brandInFront(brand: String, realDomain: String)
++        /// A well-known name is part of an unknown site's name (telegram-premium.app, wallet-telegram.com).
++        case brandInName(brand: String, realDomain: String)
++        /// The well-known name with a different ending (telegram.cc instead of telegram.org).
++        case unofficialEnding(brand: String)
++        /// Letters from more than one alphabet in one name.
++        case mixedAlphabets(names: [String])
++        /// Letters that are not plain Latin ones, without a famous site to compare with.
++        case foreignLetters(names: [String])
++        /// Text before an "@" in the address, which browsers treat as a user name: the site is what comes after it.
++        case loginPart(realHost: String)
++        /// A link shortener: the real destination is not visible.
++        case shortener
++        /// A bare IP address instead of a name.
++        case ipAddress
++        /// An ending often used by throwaway sites.
++        case riskyEnding(String)
++        /// Invisible or direction-changing characters.
++        case hiddenCharacters
++        /// Not a web address at all (javascript:, data:).
++        case unusualScheme(String)
++        /// Plain http: the connection is not encrypted.
++        case notEncrypted
++        /// The link's text shows something else than the address it opens.
++        case textDiffers
++        /// The person reported this site from Link Lens before.
++        case reportedBefore
++    }
++
++    /// One character of the shown host, and why it is marked, if it is.
++    public struct Glyph: Equatable {
++        public let character: String
++        public let note: String?
++        public let isRegistrable: Bool
++    }
++
++    public let url: String
++    /// The host the link really opens, in readable (Unicode) form.
++    public let host: String
++    /// The part of the host that names the site, "evil.com" for "telegram.org.evil.com".
++    public let registrableDomain: String
++    public let glyphs: [Glyph]
++    /// The official address the link imitates, if any.
++    public let imitates: String?
++    public let findings: [Finding]
++
++    public var verdict: Verdict {
++        return self.findings.map(LinkLensReport.severity).max() ?? .clear
++    }
++
++    public static func severity(_ finding: Finding) -> Verdict {
++        switch finding {
++        case .impersonation, .brandInFront, .mixedAlphabets, .loginPart, .hiddenCharacters, .unusualScheme, .reportedBefore:
++            return .danger
++        case let .misspelling(_, likely):
++            return likely ? .danger : .caution
++        case .brandInName, .unofficialEnding, .foreignLetters, .shortener, .ipAddress, .riskyEnding:
++            return .caution
++        case .notEncrypted, .textDiffers:
++            return .clear
++        }
++    }
++}
++
++/// A site people are likely to be lured to fakes of, with the addresses it really uses.
++struct LinkLensBrand {
++    let name: String
++    /// Registrable domains the brand really uses. The first one is shown as "the real address".
++    let domains: [String]
++    /// The name as it appears in addresses ("telegram"), compared through `skeleton`.
++    let label: String
++    /// Whether the same name with another ending is worth a warning. True for brands whose fakes are common and that
++    /// do not use country endings.
++    let strictEnding: Bool
++}
++
++let linkLensBrands: [LinkLensBrand] = [
++    LinkLensBrand(name: "Telegram", domains: ["telegram.org", "t.me", "telegram.me", "telegra.ph", "telesco.pe", "tg.dev"], label: "telegram", strictEnding: true),
++    LinkLensBrand(name: "Fragment", domains: ["fragment.com"], label: "fragment", strictEnding: true),
++    LinkLensBrand(name: "TON", domains: ["ton.org"], label: "tonorg", strictEnding: false),
++    LinkLensBrand(name: "Tonkeeper", domains: ["tonkeeper.com"], label: "tonkeeper", strictEnding: true),
++    LinkLensBrand(name: "Wallet", domains: ["wallet.tg"], label: "wallettg", strictEnding: false),
++    LinkLensBrand(name: "Binance", domains: ["binance.com"], label: "binance", strictEnding: true),
++    LinkLensBrand(name: "Bybit", domains: ["bybit.com"], label: "bybit", strictEnding: true),
++    LinkLensBrand(name: "OKX", domains: ["okx.com"], label: "okx", strictEnding: false),
++    LinkLensBrand(name: "Coinbase", domains: ["coinbase.com"], label: "coinbase", strictEnding: true),
++    LinkLensBrand(name: "MetaMask", domains: ["metamask.io"], label: "metamask", strictEnding: true),
++    LinkLensBrand(name: "Trust Wallet", domains: ["trustwallet.com"], label: "trustwallet", strictEnding: true),
++    LinkLensBrand(name: "PayPal", domains: ["paypal.com"], label: "paypal", strictEnding: false),
++    LinkLensBrand(name: "Google", domains: ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "googlevideo.com", "google.dev"], label: "google", strictEnding: false),
++    LinkLensBrand(name: "Apple", domains: ["apple.com", "icloud.com", "apple.news", "apple.co", "mzstatic.com", "icloud-content.com", "appleid.apple.com"], label: "apple", strictEnding: false),
++    LinkLensBrand(name: "iCloud", domains: ["icloud.com"], label: "icloud", strictEnding: false),
++    LinkLensBrand(name: "Microsoft", domains: ["microsoft.com", "live.com", "microsoftonline.com", "office.com", "microsoft365.com"], label: "microsoft", strictEnding: false),
++    LinkLensBrand(name: "Instagram", domains: ["instagram.com"], label: "instagram", strictEnding: true),
++    LinkLensBrand(name: "Facebook", domains: ["facebook.com", "fb.com", "fbcdn.net", "facebook.net"], label: "facebook", strictEnding: false),
++    LinkLensBrand(name: "WhatsApp", domains: ["whatsapp.com"], label: "whatsapp", strictEnding: true),
++    LinkLensBrand(name: "Amazon", domains: ["amazon.com", "amazonaws.com", "media-amazon.com"], label: "amazon", strictEnding: false),
++    LinkLensBrand(name: "Netflix", domains: ["netflix.com", "nflxext.com", "nflxvideo.net"], label: "netflix", strictEnding: false),
++    LinkLensBrand(name: "Steam", domains: ["steamcommunity.com", "steampowered.com", "steamstatic.com"], label: "steamcommunity", strictEnding: true),
++    LinkLensBrand(name: "Steam", domains: ["steampowered.com", "steamcommunity.com", "steamstatic.com"], label: "steampowered", strictEnding: true),
++    LinkLensBrand(name: "Discord", domains: ["discord.com", "discord.gg"], label: "discord", strictEnding: false),
++    LinkLensBrand(name: "GitHub", domains: ["github.com", "githubusercontent.com", "github.io"], label: "github", strictEnding: false),
++    LinkLensBrand(name: "YouTube", domains: ["youtube.com", "youtu.be"], label: "youtube", strictEnding: false),
++    LinkLensBrand(name: "TikTok", domains: ["tiktok.com"], label: "tiktok", strictEnding: false),
++    LinkLensBrand(name: "Revolut", domains: ["revolut.com"], label: "revolut", strictEnding: false),
++    LinkLensBrand(name: "Gosuslugi", domains: ["gosuslugi.ru"], label: "gosuslugi", strictEnding: true),
++    LinkLensBrand(name: "Kaspi", domains: ["kaspi.kz"], label: "kaspi", strictEnding: true),
++]
++
++private let shorteners: Set<String> = [
++    "bit.ly", "bitly.com", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "v.gd", "cutt.ly", "rb.gy", "shorturl.at",
++    "tiny.cc", "buff.ly", "clck.ru", "goo.su", "u.to", "rebrand.ly", "s.id", "t.ly", "lnkd.in", "qr.ae", "surl.li",
++    "shorturl.asia", "tiny.one", "bit.do", "urlz.fr", "l.ead.me", "linktr.ee",
++]
++
++private let riskyEndings: Set<String> = [
++    "zip", "mov", "xyz", "top", "click", "country", "gq", "tk", "ml", "cf", "ga", "work", "rest", "cam", "icu", "sbs",
++    "cfd", "buzz", "monster", "lol", "quest", "bond", "cyou", "beauty", "hair",
++]
++
++/// Second-level names under which a country ending takes three labels to name a site ("bbc.co.uk").
++private let secondLevelNames: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go", "msk", "spb"]
++
++/// Characters that are drawn like a Latin letter, by the letter they are drawn like.
++private let confusables: [UInt32: String] = [
++    // Cyrillic
++    0x0430: "a", 0x0435: "e", 0x0451: "e", 0x043E: "o", 0x0440: "p", 0x0441: "c", 0x0443: "y", 0x0445: "x",
++    0x0456: "i", 0x0457: "i", 0x0458: "j", 0x0455: "s", 0x0501: "d", 0x04BB: "h", 0x04CF: "l", 0x043A: "k",
++    0x043C: "m", 0x0442: "t", 0x051B: "q", 0x051D: "w", 0x044C: "b", 0x0432: "b", 0x043D: "h", 0x0433: "r",
++    // Greek
++    0x03BF: "o", 0x03B1: "a", 0x03BD: "v", 0x03B9: "i", 0x03BA: "k", 0x03C1: "p", 0x03C4: "t", 0x03C5: "u",
++    0x03C7: "x", 0x03B5: "e", 0x03B7: "n", 0x03C9: "w",
++    // Armenian
++    0x0585: "o", 0x0570: "h", 0x0578: "n", 0x057C: "n", 0x0561: "w", 0x0566: "q",
++    // Latin lookalikes
++    0x0131: "i", 0x0261: "g", 0x0269: "i", 0x0237: "j", 0x0280: "r", 0x1D0F: "o", 0x01C0: "l", 0x2170: "i",
++    0x217C: "l", 0xFF4F: "o", 0x0142: "l",
++    // Digits and symbols drawn like letters
++    0x0030: "o", 0x0031: "l", 0x007C: "l",
++]
++
++/// Rewrites a name the way it reads: other alphabets' lookalikes become Latin letters, accents go, and letter pairs
++/// that read as one letter ("rn" as "m", "vv" as "w") are merged. Two names with the same skeleton look the same.
++func linkLensSkeleton(_ name: String) -> String {
++    let stripped = name.lowercased().decomposedStringWithCanonicalMapping.unicodeScalars.filter { scalar in
++        !(0x0300 ... 0x036F).contains(scalar.value)
++    }
++    var result = ""
++    for scalar in stripped {
++        if let replacement = confusables[scalar.value] {
++            result += replacement
++        } else if scalar.value == 0x2D || scalar.value == 0x2E {
++            continue
++        } else {
++            result.unicodeScalars.append(scalar)
++        }
++    }
++    return result.replacingOccurrences(of: "rn", with: "m").replacingOccurrences(of: "vv", with: "w")
++}
++
++/// The name of the alphabet a letter belongs to, for those that matter in addresses.
++func linkLensScriptName(_ scalar: Unicode.Scalar) -> String? {
++    switch scalar.value {
++    case 0x30 ... 0x39, 0x2D, 0x2E, 0x5F:
++        return nil
++    case 0x41 ... 0x5A, 0x61 ... 0x7A, 0xC0 ... 0x24F, 0x1E00 ... 0x1EFF:
++        return "Latin"
++    case 0x400 ... 0x52F:
++        return "Cyrillic"
++    case 0x370 ... 0x3FF:
++        return "Greek"
++    case 0x530 ... 0x58F:
++        return "Armenian"
++    case 0x590 ... 0x5FF:
++        return "Hebrew"
++    case 0x600 ... 0x6FF:
++        return "Arabic"
++    case 0x4E00 ... 0x9FFF, 0x3040 ... 0x30FF:
++        return "CJK"
++    default:
++        return scalar.isASCII ? nil : "Other"
++    }
++}
++
++/// Edit distance with transpositions (Damerau–Levenshtein, optimal string alignment).
++func linkLensEditDistance(_ a: String, _ b: String) -> Int {
++    let a = Array(a), b = Array(b)
++    if a.isEmpty { return b.count }
++    if b.isEmpty { return a.count }
++    var d = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
++    for i in 0 ... a.count { d[i][0] = i }
++    for j in 0 ... b.count { d[0][j] = j }
++    for i in 1 ... a.count {
++        for j in 1 ... b.count {
++            let cost = a[i - 1] == b[j - 1] ? 0 : 1
++            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
++            if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
++                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
++            }
++        }
++    }
++    return d[a.count][b.count]
++}
++
++private let similarLetters: Set<String> = ["mn", "il", "ij", "lj", "oc", "oe", "ce", "uv", "vw", "gq", "bd", "pq", "hn", "nr", "ao", "ae"]
++
++/// Whether `name` is `real` with one typing slip: a letter missing, doubled or added, two neighbours swapped, or one
++/// letter replaced by one drawn much like it. A different letter that looks nothing alike (finance, binance) is a
++/// different word, not a slip.
++func linkLensIsTypo(_ name: String, of real: String) -> Bool {
++    guard name != real, linkLensEditDistance(name, real) == 1 else {
++        return false
++    }
++    let a = Array(name), b = Array(real)
++    if a.count != b.count {
++        return true
++    }
++    let differing = (0 ..< a.count).filter { a[$0] != b[$0] }
++    if differing.count == 2 {
++        return true
++    }
++    guard differing.count == 1 else {
++        return false
++    }
++    let pair = [String(a[differing[0]]), String(b[differing[0]])].sorted().joined()
++    return similarLetters.contains(pair)
++}
++
++/// The part of a host that names the site.
++func linkLensRegistrableDomain(_ host: String) -> String {
++    let labels = host.split(separator: ".").map(String.init)
++    guard labels.count > 2 else {
++        return host
++    }
++    let last = labels[labels.count - 1]
++    let second = labels[labels.count - 2]
++    if last.count == 2, secondLevelNames.contains(second) {
++        return labels.suffix(3).joined(separator: ".")
++    }
++    return labels.suffix(2).joined(separator: ".")
++}
++
++private let hiddenScalars: Set<UInt32> = [0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069, 0x00AD, 0xFEFF, 0x2060]
++
++/// Reads the host out of an address by hand: Foundation's parsers reject or rewrite many of the addresses this is for.
++private func linkLensSplit(_ url: String) -> (scheme: String?, authority: String)? {
++    var rest = Substring(url.trimmingCharacters(in: .whitespacesAndNewlines))
++    var scheme: String?
++    if let range = rest.range(of: "://") {
++        scheme = rest[..<range.lowerBound].lowercased()
++        rest = rest[range.upperBound...]
++    } else if let colon = rest.firstIndex(of: ":"), rest[..<colon].allSatisfy({ $0.isLetter }), !rest[rest.index(after: colon)...].hasPrefix("//"), rest[..<colon].count > 1, !(rest[rest.index(after: colon)...].first?.isNumber ?? false) {
++        return (rest[..<colon].lowercased(), "")
++    }
++    let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" || $0 == "\\" }) ?? rest.endIndex
++    return (scheme, String(rest[..<end]))
++}
++
++private func linkLensHostFromAuthority(_ authority: String) -> String {
++    var host = Substring(authority)
++    if let at = host.lastIndex(of: "@") {
++        host = host[host.index(after: at)...]
++    }
++    if host.hasPrefix("[") {
++        return String(host)
++    }
++    if let colon = host.lastIndex(of: ":"), host[host.index(after: colon)...].allSatisfy({ $0.isNumber }) {
++        host = host[..<colon]
++    }
++    var result = String(host).lowercased()
++    while result.hasSuffix(".") {
++        result.removeLast()
++    }
++    return result
++}
++
++/// Whether the site is one of the official addresses Link Lens compares against (telegram.org, t.me, google.com…).
++public func linkLensIsOfficialSite(_ registrableDomain: String) -> Bool {
++    let domain = registrableDomain.lowercased()
++    return linkLensBrands.contains(where: { $0.domains.contains(domain) })
++}
++
++/// Sites the person reported from Link Lens, kept on the device: a reported site always gets the full warning.
++public enum LinkLensMemory {
++    private static let key = "LinkLens.reportedSites"
++
++    public static var reportedSites: Set<String> {
++        return Set(UserDefaults.standard.stringArray(forKey: self.key) ?? [])
++    }
++
++    public static func markReported(_ registrableDomain: String) {
++        var sites = self.reportedSites
++        sites.insert(registrableDomain.lowercased())
++        UserDefaults.standard.set(Array(sites).sorted(), forKey: self.key)
++    }
++}
++
++/// Looks at a link. Returns nil for links that are not web addresses Link Lens has anything to say about
++/// (mailto:, tel:, tg: and Telegram's own internal links).
++public func analyzeLink(_ url: String, textDiffers: Bool = false, reportedSites: Set<String>? = nil) -> LinkLensReport? {
++    guard let report = linkLensAnalyze(url, textDiffers: textDiffers) else {
++        return nil
++    }
++    let reported = reportedSites ?? LinkLensMemory.reportedSites
++    guard !reported.isEmpty, reported.contains(report.registrableDomain.lowercased()) else {
++        return report
++    }
++    return LinkLensReport(url: report.url, host: report.host, registrableDomain: report.registrableDomain, glyphs: report.glyphs, imitates: report.imitates, findings: report.findings + [.reportedBefore])
++}
++
++private func linkLensAnalyze(_ url: String, textDiffers: Bool) -> LinkLensReport? {
++    guard let (scheme, authority) = linkLensSplit(url) else {
++        return nil
++    }
++    var findings: [LinkLensReport.Finding] = []
++
++    if url.unicodeScalars.contains(where: { hiddenScalars.contains($0.value) }) {
++        findings.append(.hiddenCharacters)
++    }
++
++    if let scheme {
++        switch scheme {
++        case "http", "https":
++            break
++        case "javascript", "data", "vbscript", "file":
++            return LinkLensReport(url: url, host: scheme + ":", registrableDomain: scheme + ":", glyphs: [], imitates: nil, findings: [.unusualScheme(scheme)])
++        default:
++            return nil
++        }
++    }
++    if authority.isEmpty {
++        return nil
++    }
++
++    let cleanedAuthority = String(String.UnicodeScalarView(authority.unicodeScalars.filter { !hiddenScalars.contains($0.value) }))
++    var host = linkLensHostFromAuthority(cleanedAuthority)
++
++    // A login part in front of the host, including the lookalike-slash form Telegram's own check knows.
++    if let loginUrl = externalUrlWithLoginPart(url), let realHost = loginUrl.host?.lowercased() {
++        host = realHost
++        findings.append(.loginPart(realHost: realHost))
++    } else if cleanedAuthority.contains("@") {
++        findings.append(.loginPart(realHost: host))
++    }
++
++    // Readable form of punycoded labels.
++    let displayHost = host.split(separator: ".", omittingEmptySubsequences: false).map { label -> String in
++        let label = String(label)
++        if label.hasPrefix("xn--"), let decoded = linkLensPunycodeDecode(String(label.dropFirst(4))) {
++            return decoded
++        }
++        return label
++    }.joined(separator: ".")
++
++    if displayHost.isEmpty {
++        return nil
++    }
++
++    let isIPv4 = displayHost.split(separator: ".").count == 4 && displayHost.split(separator: ".").allSatisfy { Int($0).map { (0 ... 255).contains($0) } ?? false }
++    if isIPv4 || displayHost.hasPrefix("[") {
++        findings.append(.ipAddress)
++        if scheme == "http" {
++            findings.append(.notEncrypted)
++        }
++        if textDiffers {
++            findings.append(.textDiffers)
++        }
++        return LinkLensReport(url: url, host: displayHost, registrableDomain: displayHost, glyphs: displayHost.map { LinkLensReport.Glyph(character: String($0), note: nil, isRegistrable: true) }, imitates: nil, findings: findings)
++    }
++
++    let registrable = linkLensRegistrableDomain(displayHost)
++    let registrableLabels = registrable.split(separator: ".").map(String.init)
++    let siteLabel = registrableLabels.first ?? registrable
++    let ending = registrableLabels.dropFirst().joined(separator: ".")
++
++    // Telegram's own and other official addresses are fine as they are.
++    let officialBrand = linkLensBrands.first(where: { $0.domains.contains(registrable) })
++
++    var imitates: String?
++    var notes: [Int: String] = [:]
++    let registrableStart = displayHost.count - registrable.count
++
++    // Letters from other alphabets.
++    var scripts: [String] = []
++    for scalar in displayHost.unicodeScalars {
++        if let name = linkLensScriptName(scalar), !scripts.contains(name) {
++            scripts.append(name)
++        }
++    }
++    let nonLatin = scripts.filter { $0 != "Latin" }
++
++    if officialBrand == nil {
++        // Compare the site's name, and the whole registrable domain without dots, with each brand.
++        let siteSkeleton = linkLensSkeleton(siteLabel)
++        let wholeSkeleton = linkLensSkeleton(registrable)
++        // The brand's own name with a country ending (google.de) is the brand, unless the brand never uses those.
++        var isBrandName = false
++        for brand in linkLensBrands {
++            let brandSkeleton = linkLensSkeleton(brand.label)
++            let brandDomainSkeletons = brand.domains.map { linkLensSkeleton($0) }
++            if brandDomainSkeletons.contains(wholeSkeleton) || (siteSkeleton == brandSkeleton && siteLabel != brand.label) {
++                findings.append(.impersonation(brand: brand.domains[0]))
++                imitates = brand.domains[0]
++                break
++            }
++            if siteLabel == brand.label {
++                isBrandName = true
++                if brand.strictEnding, !ending.isEmpty {
++                    findings.append(.unofficialEnding(brand: brand.domains[0]))
++                    imitates = brand.domains[0]
++                }
++                break
++            }
++            if brandSkeleton.count >= 6, linkLensIsTypo(siteSkeleton, of: brandSkeleton) {
++                findings.append(.misspelling(brand: brand.domains[0], likely: brand.strictEnding))
++                imitates = brand.domains[0]
++                break
++            }
++        }
++
++        if imitates == nil, !isBrandName {
++            // A brand's address in front of another site, or its name inside another site's name.
++            let subdomainPart = "." + String(displayHost.prefix(max(0, registrableStart)))
++            for brand in linkLensBrands {
++                if let matched = brand.domains.first(where: { subdomainPart.contains("." + $0 + ".") || subdomainPart.contains("." + $0.replacingOccurrences(of: ".", with: "-") + ".") }) {
++                    findings.append(.brandInFront(brand: matched, realDomain: registrable))
++                    imitates = matched
++                    break
++                }
++            }
++        }
++        if imitates == nil, !isBrandName {
++            let tokens = displayHost.split(whereSeparator: { $0 == "." || $0 == "-" || $0 == "_" }).map { linkLensSkeleton(String($0)) }
++            for brand in linkLensBrands where brand.label.count >= 4 {
++                if tokens.contains(linkLensSkeleton(brand.label)) || (siteLabel.count > brand.label.count + 2 && linkLensSkeleton(siteLabel).contains(linkLensSkeleton(brand.label)) && brand.label.count >= 6) {
++                    findings.append(.brandInName(brand: brand.domains[0], realDomain: registrable))
++                    imitates = brand.domains[0]
++                    break
++                }
++            }
++        }
++    }
++
++    if nonLatin.count > 0 {
++        if scripts.contains("Latin") && nonLatin.count >= 1 {
++            findings.append(.mixedAlphabets(names: scripts))
++        } else if imitates == nil {
++            findings.append(.foreignLetters(names: nonLatin))
++        }
++    }
++
++    // Mark the letters that make the lookalike.
++    let hostScalars = Array(displayHost)
++    for (index, character) in hostScalars.enumerated() {
++        guard let scalar = character.unicodeScalars.first else {
++            continue
++        }
++        if let script = linkLensScriptName(scalar), script != "Latin" {
++            if let looksLike = confusables[scalar.value] {
++                notes[index] = "\(script) \(character), not Latin \(looksLike)"
++            } else {
++                notes[index] = "\(script) letter"
++            }
++        } else if character.unicodeScalars.count > 1 || (!scalar.isASCII && linkLensScriptName(scalar) == "Latin") {
++            let base = String(String.UnicodeScalarView(String(character).decomposedStringWithCanonicalMapping.unicodeScalars.filter { !(0x0300 ... 0x036F).contains($0.value) }))
++            if base != String(character) {
++                notes[index] = "\(character) with an accent, not \(base)"
++            } else if let looksLike = confusables[scalar.value] {
++                notes[index] = "\(character), not \(looksLike)"
++            }
++        }
++    }
++    let spellsLikeBrand = findings.contains(where: {
++        switch $0 {
++        case .misspelling, .impersonation:
++            return true
++        default:
++            return false
++        }
++    })
++    if let imitates, spellsLikeBrand, notes.isEmpty, siteLabel != String(imitates.split(separator: ".").first ?? "") {
++        // A misspelling or a digit/letter swap: mark where it differs from the real name.
++        let realLabel = String(imitates.split(separator: ".").first ?? "")
++        if let range = siteLabelDifference(siteLabel, realLabel) {
++            for offset in range {
++                let index = registrableStart + offset
++                if index < hostScalars.count {
++                    let character = hostScalars[index]
++                    if character == "0" {
++                        notes[index] = "The number 0, not the letter o"
++                    } else if character == "1" {
++                        notes[index] = "The number 1, not the letter l"
++                    } else {
++                        notes[index] = "Not in \(imitates)"
++                    }
++                }
++            }
++        }
++    }
++
++    if shorteners.contains(registrable) || shorteners.contains(displayHost) {
++        findings.append(.shortener)
++    }
++    if let tld = registrableLabels.last, riskyEndings.contains(tld) {
++        findings.append(.riskyEnding("." + tld))
++    }
++    if scheme == "http" {
++        findings.append(.notEncrypted)
++    }
++    if textDiffers {
++        findings.append(.textDiffers)
++    }
++
++    let glyphs = hostScalars.enumerated().map { index, character in
++        LinkLensReport.Glyph(character: String(character), note: notes[index], isRegistrable: index >= registrableStart)
++    }
++    return LinkLensReport(url: url, host: displayHost, registrableDomain: registrable, glyphs: glyphs, imitates: imitates, findings: findings)
++}
++
++/// The positions in `label` that differ from `real`, after their common start and end.
++private func siteLabelDifference(_ label: String, _ real: String) -> Range<Int>? {
++    let a = Array(label), b = Array(real)
++    var start = 0
++    while start < a.count, start < b.count, a[start] == b[start] {
++        start += 1
++    }
++    var endA = a.count, endB = b.count
++    while endA > start, endB > start, a[endA - 1] == b[endB - 1] {
++        endA -= 1
++        endB -= 1
++    }
++    if endA > start {
++        return start ..< endA
++    }
++    // A missing letter: mark the letter after the gap.
++    if start < a.count {
++        return start ..< start + 1
++    }
++    return a.isEmpty ? nil : (a.count - 1) ..< a.count
++}
++
++/// RFC 3492 punycode decoding of one label without its "xn--".
++func linkLensPunycodeDecode(_ input: String) -> String? {
++    let base = 36, tmin = 1, tmax = 26, skew = 38, damp = 700
++    var n = 128, i = 0, bias = 72
++    var output: [Unicode.Scalar] = []
++    var rest = Substring(input)
++    if let delimiter = input.lastIndex(of: "-") {
++        for character in input[..<delimiter] {
++            guard let scalar = character.unicodeScalars.first, scalar.isASCII else {
++                return nil
++            }
++            output.append(scalar)
++        }
++        rest = input[input.index(after: delimiter)...]
++    }
++    func digit(_ c: Character) -> Int? {
++        guard let v = c.asciiValue else { return nil }
++        switch v {
++        case 48 ... 57: return Int(v) - 22
++        case 65 ... 90: return Int(v) - 65
++        case 97 ... 122: return Int(v) - 97
++        default: return nil
++        }
++    }
++    func adapt(_ delta: Int, _ numPoints: Int, _ first: Bool) -> Int {
++        var delta = first ? delta / damp : delta / 2
++        delta += delta / numPoints
++        var k = 0
++        while delta > ((base - tmin) * tmax) / 2 {
++            delta /= base - tmin
++            k += base
++        }
++        return k + (base - tmin + 1) * delta / (delta + skew)
++    }
++    var iterator = rest.makeIterator()
++    var pending = iterator.next()
++    while pending != nil {
++        let oldi = i
++        var w = 1
++        var k = base
++        while true {
++            guard let c = pending, let d = digit(c) else {
++                return nil
++            }
++            pending = iterator.next()
++            i += d * w
++            let t = k <= bias ? tmin : (k >= bias + tmax ? tmax : k - bias)
++            if d < t {
++                break
++            }
++            w *= base - t
++            k += base
++            if i > 0x10FFFF * 4 {
++                return nil
++            }
++        }
++        bias = adapt(i - oldi, output.count + 1, oldi == 0)
++        n += i / (output.count + 1)
++        i %= output.count + 1
++        guard let scalar = Unicode.Scalar(n) else {
++            return nil
++        }
++        output.insert(scalar, at: i)
++        i += 1
++    }
++    var result = ""
++    result.unicodeScalars.append(contentsOf: output)
++    return result
++}
+diff --git a/submodules/LinkLens/Tests/LinkLensTests.swift b/submodules/LinkLens/Tests/LinkLensTests.swift
+new file mode 100644
+index 00000000..13d7c890
+--- /dev/null
++++ b/submodules/LinkLens/Tests/LinkLensTests.swift
+@@ -0,0 +1,131 @@
++import Foundation
++import XCTest
++@testable import LinkLens
++
++final class LinkLensTests: XCTestCase {
++    private func verdict(_ url: String, textDiffers: Bool = false) -> LinkLensReport.Verdict? {
++        return analyzeLink(url, textDiffers: textDiffers)?.verdict
++    }
++
++    // Addresses made to look like a well-known site.
++    func testLookalikesAreDangerous() {
++        let cases: [(String, String)] = [
++            ("https://telegr\u{0430}m.org/login", "telegram.org"),      // Cyrillic а
++            ("https://xn--telegrm-7fg.org", "telegram.org"),            // the same, punycoded
++            ("https://telegrarn.org", "telegram.org"),                  // rn reads as m
++            ("https://te1egram.org", "telegram.org"),                   // digit one for l
++            ("https://telegarm.org", "telegram.org"),                   // swapped letters
++            ("https://telegam.org", "telegram.org"),                    // a missing letter
++            ("https://tellegram.org", "telegram.org"),                  // a doubled letter
++            ("https://fragrnent.com", "fragment.com"),
++            ("https://b\u{0456}nance.com", "binance.com"),              // Cyrillic і
++            ("https://telegram.org.verify-login.ru/auth", "telegram.org"),
++            ("https://t.me.premium-gift.top", "t.me"),
++        ]
++        for (url, brand) in cases {
++            let report = analyzeLink(url)
++            XCTAssertEqual(report?.verdict, .danger, url)
++            XCTAssertEqual(report?.imitates, brand, url)
++        }
++    }
++
++    func testFamousNameInsideAnotherSiteIsCaution() {
++        let report = analyzeLink("https://telegram-premium.app/claim")
++        XCTAssertEqual(report?.verdict, .caution)
++        XCTAssertEqual(report?.registrableDomain, "telegram-premium.app")
++        XCTAssertEqual(report?.imitates, "telegram.org")
++        XCTAssertEqual(verdict("https://wallet-telegram.com"), .caution)
++        XCTAssertEqual(verdict("https://telegram.cc"), .caution)
++    }
++
++    func testHiddenTricksAreDangerous() {
++        XCTAssertEqual(verdict("https://telegram.org@evil.com/x"), .danger)
++        XCTAssertEqual(analyzeLink("https://telegram.org\u{2215}login\u{2215}@evil.com")?.findings.first, .loginPart(realHost: "evil.com"))
++        XCTAssertEqual(verdict("https://example.com/\u{202E}gpj.exe"), .danger)
++        XCTAssertEqual(verdict("javascript:alert(1)"), .danger)
++    }
++
++    func testOtherWarnings() {
++        XCTAssertEqual(analyzeLink("https://bit.ly/3abc")?.findings, [.shortener])
++        XCTAssertEqual(verdict("http://192.168.0.1/admin"), .caution)
++        XCTAssertEqual(analyzeLink("https://free-gifts.xyz")?.findings, [.riskyEnding(".xyz")])
++    }
++
++    // Everyday links stay quiet: no sheet in front of them.
++    func testEverydayLinksAreClear() {
++        let urls = [
++            "https://telegram.org/blog",
++            "https://web.telegram.org/k/",
++            "https://t.me/durov",
++            "https://telegra.ph/Some-Article-01-01",
++            "https://google.com/search?q=apple",
++            "https://www.google.de/maps",
++            "https://lh3.googleusercontent.com/a/b",
++            "https://www.youtube.com/watch?v=x",
++            "https://github.com/TelegramMessenger/Telegram-iOS",
++            "https://en.wikipedia.org/wiki/Phishing",
++            "https://www.bbc.co.uk/news",
++            "https://www.telegraph.co.uk/news/",
++            "https://apply.com",
++            "https://finance.yahoo.com",
++            "https://www.apple.com/iphone/",
++            "https://example.com",
++            "https://revolut.com",
++            "https://store.steampowered.com/app/1",
++            "example.com/page",
++        ]
++        for url in urls {
++            XCTAssertEqual(verdict(url), .clear, url)
++        }
++    }
++
++    func testNonWebLinksAreIgnored() {
++        XCTAssertNil(analyzeLink("mailto:someone@example.com"))
++        XCTAssertNil(analyzeLink("tel:+1234567"))
++        XCTAssertNil(analyzeLink("tg://resolve?domain=durov"))
++    }
++
++    func testPlainHttpAndDifferentTextAloneDoNotWarn() {
++        XCTAssertEqual(verdict("http://example.com"), .clear)
++        XCTAssertEqual(verdict("https://example.com", textDiffers: true), .clear)
++        XCTAssertEqual(analyzeLink("https://example.com", textDiffers: true)?.findings, [.textDiffers])
++    }
++
++    func testLookalikeLettersAreMarked() {
++        let report = analyzeLink("https://telegr\u{0430}m.org")
++        let marked = report?.glyphs.filter { $0.note != nil }
++        XCTAssertEqual(marked?.count, 1)
++        XCTAssertEqual(marked?.first?.character, "\u{0430}")
++        XCTAssertEqual(marked?.first?.note, "Cyrillic \u{0430}, not Latin a")
++
++        let digit = analyzeLink("https://te1egram.org")?.glyphs.filter { $0.note != nil }
++        XCTAssertEqual(digit?.first?.character, "1")
++    }
++
++    func testOnlyMisspellingsMarkLetters() {
++        // A famous address in front of another site: no letter is "wrong", the site is.
++        let report = analyzeLink("https://telegram.org.verify-login.ru/auth")
++        XCTAssertEqual(report?.glyphs.filter { $0.note != nil }.count, 0)
++        XCTAssertEqual(report?.registrableDomain, "verify-login.ru")
++    }
++
++    func testReportedSitesAlwaysWarn() {
++        let report = analyzeLink("https://www.example.com/page", reportedSites: ["example.com"])
++        XCTAssertEqual(report?.verdict, .danger)
++        XCTAssertEqual(report?.findings.last, .reportedBefore)
++        XCTAssertEqual(analyzeLink("https://example.org", reportedSites: ["example.com"])?.verdict, .clear)
++    }
++
++    func testPunycode() {
++        XCTAssertEqual(linkLensPunycodeDecode("mnchen-3ya"), "münchen")
++        XCTAssertEqual(analyzeLink("https://xn--mnchen-3ya.de")?.host, "münchen.de")
++    }
++
++    func testSkeleton() {
++        XCTAssertEqual(linkLensSkeleton("telegr\u{0430}m"), "telegram")
++        XCTAssertEqual(linkLensSkeleton("telegrarn"), "telegram")
++        XCTAssertEqual(linkLensSkeleton("tél\u{00E9}gram"), "telegram")
++        XCTAssertTrue(linkLensIsTypo("telegarm", of: "telegram"))
++        XCTAssertFalse(linkLensIsTypo("finance", of: "binance"))
++    }
++}
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index 116004c3..796b4c15 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -65,6 +65,8 @@ swift_library(
+         "//conditions:default": [],
+     }),
+     deps = [
++        "//submodules/LinkLens",
++        "//submodules/TelegramUI/Components/LinkLensScreen",
+         "//submodules/CrashReporting:CrashReporting",
+         "//third-party/recaptcha:RecaptchaEnterprise",
+         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+diff --git a/submodules/TelegramUI/Components/LinkLensScreen/BUILD b/submodules/TelegramUI/Components/LinkLensScreen/BUILD
+new file mode 100644
+index 00000000..633683c0
+--- /dev/null
++++ b/submodules/TelegramUI/Components/LinkLensScreen/BUILD
+@@ -0,0 +1,24 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "LinkLensScreen",
++    module_name = "LinkLensScreen",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/AsyncDisplayKit",
++        "//submodules/Display",
++        "//submodules/ComponentFlow",
++        "//submodules/TelegramUI/Components/LottieComponent",
++        "//submodules/AppBundle",
++        "//submodules/TelegramPresentationData",
++        "//submodules/LinkLens",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
+diff --git a/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensScreen.swift b/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensScreen.swift
+new file mode 100644
+index 00000000..323a9a0a
+--- /dev/null
++++ b/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensScreen.swift
+@@ -0,0 +1,1188 @@
++import Foundation
++import UIKit
++import AsyncDisplayKit
++import Display
++import ComponentFlow
++import LottieComponent
++import AppBundle
++import TelegramPresentationData
++import LinkLens
++
++/// Link Lens: shown instead of opening a link that looks like something it is not, and from "Check Link" in a link's
++/// menu. A lens sweeps across the address and stops on the letters that give it away.
++public final class LinkLensScreen: ViewController {
++    public enum Mode {
++        /// Shown on its own when a suspicious link is tapped: the safe choice is the main button.
++        case warning
++        /// Asked for from the link's menu: a clear link can be opened or copied from here.
++        case inspect
++    }
++
++    private var report: LinkLensReport
++    private let mode: Mode
++    private let presentationData: PresentationData
++    private let colors: LinkLensColors
++    private let open: () -> Void
++    private let copy: (String) -> Void
++    private let reportSite: (LinkLensReport) -> Void
++    private var screenView: LinkLensScreenView?
++    private var lastLayout: (size: CGSize, bottomInset: CGFloat, sideInset: CGFloat)?
++    private var didAppear = false
++    private var resolver: LinkLensUnshortener?
++    /// Called once the sheet has gone, whichever way it was closed.
++    public var onDismiss: (() -> Void)?
++
++    /// - Parameters:
++    ///   - copy: copies the given address.
++    ///   - reportSite: called with the report on screen when Report is tapped, just before the sheet closes.
++    public init(presentationData: PresentationData, report: LinkLensReport, mode: Mode, open: @escaping () -> Void, copy: @escaping (String) -> Void, reportSite: @escaping (LinkLensReport) -> Void) {
++        self.presentationData = presentationData
++        self.colors = LinkLensColors(presentationData: presentationData)
++        self.report = report
++        self.mode = mode
++        self.open = open
++        self.copy = copy
++        self.reportSite = reportSite
++        super.init(navigationBarPresentationData: nil)
++        self.statusBar.statusBarStyle = .Ignore
++        self.blocksBackgroundWhenInOverlay = true
++    }
++
++    required init(coder aDecoder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    deinit {
++        self.resolver?.cancel()
++    }
++
++    override public func loadDisplayNode() {
++        self.displayNode = ASDisplayNode()
++        self.displayNodeDidLoad()
++        self.install(LinkLensScreenView(report: self.report, mode: self.mode, colors: self.colors, via: nil))
++    }
++
++    private func install(_ view: LinkLensScreenView) {
++        view.action = { [weak self] action in
++            self?.handle(action)
++        }
++        self.displayNode.view.addSubview(view)
++        self.screenView = view
++        if let layout = self.lastLayout {
++            view.frame = CGRect(origin: .zero, size: layout.size)
++            view.update(size: layout.size, bottomInset: layout.bottomInset, sideInset: layout.sideInset)
++        }
++    }
++
++    private func handle(_ action: LinkLensScreenView.Action) {
++        switch action {
++        case .close:
++            self.dismissAnimated(completion: nil)
++        case .open:
++            self.dismissAnimated(completion: { [open = self.open] in open() })
++        case .copy:
++            self.copy(self.report.url)
++            self.dismissAnimated(completion: nil)
++        case .report:
++            // Like Copy: the follow-up (a toast, Telegram's report flow) is shown first, under the sheet as it slides away.
++            self.reportSite(self.report)
++            self.dismissAnimated(completion: nil)
++        case .reveal:
++            self.revealDestination()
++        }
++    }
++
++    /// Asks the shortener where it leads, then swaps the sheet for one about the real address.
++    private func revealDestination() {
++        guard self.resolver == nil else {
++            return
++        }
++        self.screenView?.setRevealing()
++        let resolver = LinkLensUnshortener()
++        self.resolver = resolver
++        let shortReport = self.report
++        resolver.resolve(shortReport.url) { [weak self] destination in
++            guard let self else {
++                return
++            }
++            self.resolver = nil
++            guard let destination, let next = analyzeLink(destination), next.host != shortReport.host else {
++                self.screenView?.revealFailed()
++                return
++            }
++            var via = shortReport.url
++            if let range = via.range(of: "://") {
++                via = String(via[range.upperBound...])
++            }
++            self.replace(with: next, via: via)
++        }
++    }
++
++    private func replace(with next: LinkLensReport, via: String) {
++        guard let old = self.screenView else {
++            return
++        }
++        self.report = next
++        let view = LinkLensScreenView(report: next, mode: self.mode, colors: self.colors, via: via)
++        self.install(view)
++        old.handOver()
++        view.animateIn(replacing: true)
++        UIView.animate(withDuration: 0.25, delay: 0.0, options: [.curveEaseIn], animations: {
++            old.alpha = 0.0
++        }, completion: { _ in
++            old.removeFromSuperview()
++        })
++    }
++
++    override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
++        super.containerLayoutUpdated(layout, transition: transition)
++        let bottom = max(layout.intrinsicInsets.bottom, layout.safeInsets.bottom)
++        let side = max(layout.safeInsets.left, layout.safeInsets.right)
++        self.lastLayout = (layout.size, bottom, side)
++        for case let view as LinkLensScreenView in self.displayNode.view.subviews {
++            view.frame = CGRect(origin: .zero, size: layout.size)
++            view.update(size: layout.size, bottomInset: bottom, sideInset: side)
++        }
++    }
++
++    override public func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        if !self.didAppear {
++            self.didAppear = true
++            self.screenView?.animateIn(replacing: false)
++        }
++    }
++
++    private func dismissAnimated(completion: (() -> Void)?) {
++        self.resolver?.cancel()
++        self.resolver = nil
++        self.screenView?.animateOut { [weak self] in
++            self?.presentingViewController?.dismiss(animated: false, completion: nil)
++            self?.dismiss()
++            self?.onDismiss?()
++            completion?()
++        }
++    }
++}
++
++struct LinkLensColors {
++    let isDark: Bool
++    let card: UIColor
++    let panel: UIColor
++    let text: UIColor
++    let secondary: UIColor
++    let accent: UIColor
++    let onAccent: UIColor
++    let danger: UIColor
++    let caution: UIColor
++    let clear: UIColor
++    let dim: UIColor
++
++    init(presentationData: PresentationData) {
++        let theme = presentationData.theme
++        self.isDark = theme.overallDarkAppearance
++        self.card = theme.actionSheet.opaqueItemBackgroundColor
++        self.panel = theme.list.blocksBackgroundColor
++        self.text = theme.list.itemPrimaryTextColor
++        self.secondary = theme.list.itemSecondaryTextColor
++        self.accent = theme.list.itemAccentColor
++        self.onAccent = theme.list.itemCheckColors.foregroundColor
++        self.danger = theme.list.itemDestructiveColor
++        self.caution = self.isDark ? UIColor(red: 1.0, green: 0.624, blue: 0.039, alpha: 1.0) : UIColor(red: 1.0, green: 0.584, blue: 0.0, alpha: 1.0)
++        self.clear = self.isDark ? UIColor(red: 0.188, green: 0.82, blue: 0.345, alpha: 1.0) : UIColor(red: 0.204, green: 0.78, blue: 0.349, alpha: 1.0)
++        self.dim = UIColor(white: 0.0, alpha: self.isDark ? 0.55 : 0.4)
++    }
++
++    func tone(_ verdict: LinkLensReport.Verdict) -> UIColor {
++        switch verdict {
++        case .danger:
++            return self.danger
++        case .caution:
++            return self.caution
++        case .clear:
++            return self.clear
++        }
++    }
++}
++
++/// The words shown for a report.
++enum LinkLensText {
++    static func title(_ verdict: LinkLensReport.Verdict) -> String {
++        switch verdict {
++        case .danger:
++            return "This link looks fake"
++        case .caution:
++            return "Check this link first"
++        case .clear:
++            return "No warning signs"
++        }
++    }
++
++    /// One sentence for the most serious finding.
++    static func headline(_ report: LinkLensReport) -> String {
++        let main = report.findings.max(by: { LinkLensReport.severity($0) < LinkLensReport.severity($1) })
++        guard let main, LinkLensReport.severity(main) > .clear else {
++            return "The address is what it looks like. Telegram checked it on your phone."
++        }
++        return self.sentence(main, report: report)
++    }
++
++    static func sentence(_ finding: LinkLensReport.Finding, report: LinkLensReport) -> String {
++        switch finding {
++        case let .impersonation(brand):
++            return "It’s drawn to look like \(brand), but it’s a different site."
++        case let .misspelling(brand, _):
++            return "It’s one letter away from \(brand)."
++        case let .brandInFront(brand, realDomain):
++            return "It starts with \(brand), but the site is \(realDomain)."
++        case let .brandInName(brand, realDomain):
++            return "It uses a well-known name, but the site is \(realDomain), not \(brand)."
++        case let .unofficialEnding(brand):
++            return "It isn’t the official \(brand)."
++        case let .mixedAlphabets(names):
++            return "Its name mixes \(self.list(names)) letters, which can look identical."
++        case let .foreignLetters(names):
++            return "Its name uses \(self.list(names)) letters that can pass for Latin ones."
++        case let .loginPart(realHost):
++            return "Everything before “@” is ignored: it opens \(realHost)."
++        case .shortener:
++            return "It’s a short link: where it really goes is hidden."
++        case .ipAddress:
++            return "It opens a bare number address instead of a named site."
++        case let .riskyEnding(ending):
++            return "Addresses ending in \(ending) are often used for throwaway sites."
++        case .hiddenCharacters:
++            return "It contains invisible characters that change how it reads."
++        case let .unusualScheme(scheme):
++            return "It runs \(scheme): code instead of opening a page."
++        case .notEncrypted:
++            return "The connection isn’t encrypted (http)."
++        case .textDiffers:
++            return "The link’s text shows something other than where it goes."
++        case .reportedBefore:
++            return "You reported this site before."
++        }
++    }
++
++    static func symbol(_ finding: LinkLensReport.Finding) -> String {
++        switch finding {
++        case .impersonation, .misspelling, .mixedAlphabets, .foreignLetters:
++            return "textformat.abc"
++        case .brandInFront, .brandInName, .unofficialEnding:
++            return "building.columns"
++        case .loginPart:
++            return "at"
++        case .shortener:
++            return "link"
++        case .ipAddress:
++            return "number"
++        case .riskyEnding:
++            return "globe"
++        case .hiddenCharacters:
++            return "eye.slash"
++        case .unusualScheme:
++            return "chevron.left.forwardslash.chevron.right"
++        case .notEncrypted:
++            return "lock.open"
++        case .textDiffers:
++            return "text.quote"
++        case .reportedBefore:
++            return "flag.fill"
++        }
++    }
++
++    private static func list(_ names: [String]) -> String {
++        if names.count <= 1 {
++            return names.first ?? ""
++        }
++        return names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
++    }
++}
++
++final class LinkLensScreenView: UIView {
++    enum Action {
++        case close
++        case open
++        case copy
++        case report
++        case reveal
++    }
++
++    var action: ((Action) -> Void)?
++
++    private let report: LinkLensReport
++    private let mode: Mode
++    private let colors: LinkLensColors
++    private let tone: UIColor
++    typealias Mode = LinkLensScreen.Mode
++
++    private let via: String?
++    private let dimView = UIView()
++    private let card = UIView()
++    private let badge = UIView()
++    private let badgeGradient = CAGradientLayer()
++    private let badgeAnimation = ComponentView<Empty>()
++    private let viaLabel = UILabel()
++    private let revealButton = UIButton(type: .custom)
++    private let revealSpinner = UIActivityIndicatorView(style: .medium)
++    private let titleLabel = UILabel()
++    private let headlineLabel = UILabel()
++    private let panel = UIView()
++    private let domainRow: LinkLensDomainRow
++    private let lens = LinkLensMagnifier()
++    private let realCaption = UILabel()
++    private let realLabel = UILabel()
++    private var noteRows: [(chip: UILabel, text: UILabel)] = []
++    private var findingRows: [(icon: UIImageView, text: UILabel)] = []
++    private let urlLabel = UILabel()
++    private let primaryButton = UIButton(type: .custom)
++    private let secondaryButton = UIButton(type: .custom)
++    private let reportButton = UIButton(type: .custom)
++
++    private var size = CGSize()
++    private var bottomInset: CGFloat = 0.0
++    private var sideInset: CGFloat = 0.0
++    private var lensLink: CADisplayLink?
++    private var lensStart: CFTimeInterval = 0.0
++    private var lensTargetX: CGFloat?
++    private var revealed = Set<Int>()
++    private var lastRevealHaptic: CFTimeInterval = 0.0
++
++    init(report: LinkLensReport, mode: Mode, colors: LinkLensColors, via: String?) {
++        self.report = report
++        self.via = via
++        self.mode = mode
++        self.colors = colors
++        self.tone = colors.tone(report.verdict)
++        self.domainRow = LinkLensDomainRow(report: report, colors: colors)
++        super.init(frame: .zero)
++
++        self.dimView.backgroundColor = colors.dim
++        self.dimView.alpha = 0.0
++        self.dimView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.closePressed)))
++        self.addSubview(self.dimView)
++
++        self.card.backgroundColor = colors.card
++        self.card.layer.cornerRadius = 38.0
++        self.card.layer.cornerCurve = .continuous
++        self.card.clipsToBounds = true
++        self.addSubview(self.card)
++        let pan = UIPanGestureRecognizer(target: self, action: #selector(self.cardPanned(_:)))
++        self.card.addGestureRecognizer(pan)
++
++        // Telegram's own way to head a sheet: a filled circle with a white animation that plays once.
++        self.badge.layer.cornerRadius = 40.0
++        self.badge.clipsToBounds = true
++        self.badgeGradient.colors = [self.tone.mixedWith(.white, alpha: 0.28).cgColor, self.tone.cgColor]
++        self.badgeGradient.startPoint = CGPoint(x: 0.2, y: 0.0)
++        self.badgeGradient.endPoint = CGPoint(x: 0.8, y: 1.0)
++        self.badge.layer.addSublayer(self.badgeGradient)
++        self.badge.isAccessibilityElement = false
++        self.card.addSubview(self.badge)
++
++        self.titleLabel.text = LinkLensText.title(report.verdict)
++        self.titleLabel.font = UIFont.systemFont(ofSize: 22.0, weight: .bold)
++        self.titleLabel.textColor = colors.text
++        self.titleLabel.textAlignment = .center
++        self.titleLabel.accessibilityTraits = .header
++        self.card.addSubview(self.titleLabel)
++
++        if via != nil && report.verdict == .clear {
++            self.headlineLabel.text = "The short link opens a site with no warning signs."
++        } else {
++            self.headlineLabel.text = LinkLensText.headline(report)
++        }
++        self.headlineLabel.font = UIFont.systemFont(ofSize: 15.0)
++        self.headlineLabel.textColor = colors.secondary
++        self.headlineLabel.textAlignment = .center
++        self.headlineLabel.numberOfLines = 0
++        self.card.addSubview(self.headlineLabel)
++
++        self.panel.backgroundColor = colors.panel
++        self.panel.layer.cornerRadius = 20.0
++        self.panel.layer.cornerCurve = .continuous
++        self.panel.clipsToBounds = true
++        self.card.addSubview(self.panel)
++        if let via {
++            self.viaLabel.text = "\(via) leads to"
++            self.viaLabel.font = UIFont.systemFont(ofSize: 13.0)
++            self.viaLabel.textColor = colors.secondary
++            self.viaLabel.textAlignment = .center
++            self.viaLabel.lineBreakMode = .byTruncatingMiddle
++            self.panel.addSubview(self.viaLabel)
++        }
++        self.panel.addSubview(self.domainRow)
++        if via == nil, report.findings.contains(.shortener) {
++            self.revealButton.setTitle("Show where it goes", for: .normal)
++            self.revealButton.setTitleColor(colors.accent, for: .normal)
++            self.revealButton.setTitleColor(colors.secondary, for: .disabled)
++            self.revealButton.titleLabel?.font = UIFont.systemFont(ofSize: 15.0, weight: .semibold)
++            self.revealButton.backgroundColor = colors.accent.withAlphaComponent(0.12)
++            self.revealButton.layer.cornerRadius = 17.0
++            self.revealButton.layer.cornerCurve = .continuous
++            self.revealButton.accessibilityHint = "Asks the short link service where it goes, without opening the page."
++            self.revealButton.addTarget(self, action: #selector(self.revealPressed), for: .touchUpInside)
++            self.panel.addSubview(self.revealButton)
++            self.revealSpinner.color = colors.secondary
++            self.revealSpinner.hidesWhenStopped = true
++            self.panel.addSubview(self.revealSpinner)
++        }
++        self.lens.configure(replica: LinkLensDomainRow(report: report, colors: colors), colors: colors)
++        self.lens.alpha = 0.0
++        self.panel.addSubview(self.lens)
++        self.panel.isAccessibilityElement = true
++        self.panel.accessibilityLabel = self.domainAccessibilityLabel()
++
++        if let imitates = report.imitates {
++            self.realCaption.text = "Real address"
++            self.realCaption.font = UIFont.systemFont(ofSize: 13.0)
++            self.realCaption.textColor = colors.secondary
++            self.panel.addSubview(self.realCaption)
++            self.realLabel.text = imitates
++            self.realLabel.font = UIFont.monospacedSystemFont(ofSize: 17.0, weight: .semibold)
++            self.realLabel.textColor = colors.clear
++            self.panel.addSubview(self.realLabel)
++        }
++
++        for glyph in report.glyphs {
++            guard let note = glyph.note, !self.noteRows.contains(where: { $0.chip.text == glyph.character }) else {
++                continue
++            }
++            let chip = UILabel()
++            chip.text = glyph.character
++            chip.font = UIFont.monospacedSystemFont(ofSize: 15.0, weight: .bold)
++            chip.textColor = self.tone
++            chip.textAlignment = .center
++            chip.backgroundColor = self.tone.withAlphaComponent(0.14)
++            chip.layer.cornerRadius = 7.0
++            chip.clipsToBounds = true
++            let text = UILabel()
++            text.text = note
++            text.font = UIFont.systemFont(ofSize: 14.0)
++            text.textColor = colors.text
++            text.numberOfLines = 0
++            self.panel.addSubview(chip)
++            self.panel.addSubview(text)
++            self.noteRows.append((chip, text))
++            if self.noteRows.count == 3 {
++                break
++            }
++        }
++
++        let main = report.findings.max(by: { LinkLensReport.severity($0) < LinkLensReport.severity($1) })
++        for finding in report.findings where finding != main {
++            let icon = UIImageView(image: UIImage(systemName: LinkLensText.symbol(finding), withConfiguration: UIImage.SymbolConfiguration(pointSize: 14.0, weight: .medium)))
++            icon.tintColor = LinkLensReport.severity(finding) == .clear ? colors.secondary : colors.tone(LinkLensReport.severity(finding))
++            icon.contentMode = .center
++            let text = UILabel()
++            text.text = LinkLensText.sentence(finding, report: report)
++            text.font = UIFont.systemFont(ofSize: 14.0)
++            text.textColor = colors.secondary
++            text.numberOfLines = 0
++            self.card.addSubview(icon)
++            self.card.addSubview(text)
++            self.findingRows.append((icon, text))
++        }
++
++        self.urlLabel.text = report.url
++        self.urlLabel.font = UIFont.monospacedSystemFont(ofSize: 12.0, weight: .regular)
++        self.urlLabel.textColor = colors.secondary
++        self.urlLabel.numberOfLines = 2
++        self.urlLabel.lineBreakMode = .byTruncatingMiddle
++        self.urlLabel.textAlignment = .center
++        self.urlLabel.accessibilityLabel = "Full link: \(report.url)"
++        self.card.addSubview(self.urlLabel)
++
++        let warns = report.verdict > .clear
++        let primaryTitle = warns ? "Go Back" : "Open Link"
++        let secondaryTitle = warns ? "Open Anyway" : "Copy Link"
++        self.primaryButton.setTitle(primaryTitle, for: .normal)
++        self.primaryButton.setTitleColor(colors.onAccent, for: .normal)
++        self.primaryButton.titleLabel?.font = UIFont.systemFont(ofSize: 17.0, weight: .semibold)
++        self.primaryButton.backgroundColor = colors.accent
++        self.primaryButton.layer.cornerRadius = 26.0
++        self.primaryButton.layer.cornerCurve = .continuous
++        self.primaryButton.addTarget(self, action: #selector(self.primaryPressed), for: .touchUpInside)
++        self.card.addSubview(self.primaryButton)
++
++        let secondaryColor = report.verdict == .danger ? colors.danger : colors.accent
++        self.secondaryButton.setTitle(secondaryTitle, for: .normal)
++        self.secondaryButton.setTitleColor(secondaryColor, for: .normal)
++        self.secondaryButton.titleLabel?.font = UIFont.systemFont(ofSize: 16.0, weight: .medium)
++        self.secondaryButton.backgroundColor = colors.panel
++        self.secondaryButton.layer.cornerRadius = 16.0
++        self.secondaryButton.layer.cornerCurve = .continuous
++        self.secondaryButton.addTarget(self, action: #selector(self.secondaryPressed), for: .touchUpInside)
++        self.card.addSubview(self.secondaryButton)
++
++        let flag = UIImage(bundleImageName: "Chat/Context Menu/Report")?.withRenderingMode(.alwaysTemplate)
++        var reportConfiguration = UIButton.Configuration.plain()
++        reportConfiguration.image = flag
++        reportConfiguration.imagePadding = 6.0
++        reportConfiguration.baseForegroundColor = colors.danger
++        reportConfiguration.background.backgroundColor = colors.panel
++        reportConfiguration.background.cornerRadius = 16.0
++        var reportTitle = AttributedString("Report")
++        reportTitle.font = UIFont.systemFont(ofSize: 16.0, weight: .medium)
++        reportConfiguration.attributedTitle = reportTitle
++        self.reportButton.configuration = reportConfiguration
++        self.reportButton.configurationUpdateHandler = { button in
++            // No dimming on press: the spring scale is the feedback.
++            button.configuration?.baseForegroundColor = colors.danger
++        }
++        self.reportButton.accessibilityHint = "Reports the link to Telegram. Link Lens will always warn you about this site."
++        self.reportButton.addTarget(self, action: #selector(self.reportPressed), for: .touchUpInside)
++        self.card.addSubview(self.reportButton)
++
++        for button in [self.primaryButton, self.secondaryButton, self.reportButton, self.revealButton] {
++            button.addAction(UIAction { [weak button] _ in
++                UIView.animate(withDuration: 0.12, delay: 0.0, options: [.beginFromCurrentState, .allowUserInteraction]) {
++                    button?.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
++                }
++            }, for: [.touchDown, .touchDragEnter])
++            button.addAction(UIAction { [weak button] _ in
++                UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.5, initialSpringVelocity: 0.0, options: [.beginFromCurrentState, .allowUserInteraction]) {
++                    button?.transform = .identity
++                }
++            }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
++        }
++
++        self.accessibilityViewIsModal = true
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    deinit {
++        self.lensLink?.invalidate()
++    }
++
++    private func domainAccessibilityLabel() -> String {
++        var label = "Address: \(self.report.host)."
++        for (index, glyph) in self.report.glyphs.enumerated() {
++            if let note = glyph.note {
++                label += " Letter \(index + 1): \(note)."
++            }
++        }
++        if let imitates = self.report.imitates {
++            label += " Real address: \(imitates)."
++        }
++        return label
++    }
++
++    // MARK: Layout
++
++    func update(size: CGSize, bottomInset: CGFloat, sideInset: CGFloat) {
++        self.size = size
++        self.bottomInset = bottomInset
++        self.sideInset = sideInset
++        self.setNeedsLayout()
++        self.layoutIfNeeded()
++    }
++
++    private func place(_ view: UIView, _ frame: CGRect) {
++        view.bounds = CGRect(origin: .zero, size: frame.size)
++        view.center = CGPoint(x: frame.midX, y: frame.midY)
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let size = self.size == .zero ? self.bounds.size : self.size
++        self.dimView.frame = CGRect(origin: .zero, size: size)
++
++        let margin: CGFloat = 8.0
++        let cardWidth = min(size.width - margin * 2.0 - self.sideInset * 2.0, 460.0)
++        let inner: CGFloat = 24.0
++        let contentWidth = cardWidth - inner * 2.0
++        var y: CGFloat = 28.0
++
++        let badgeSize: CGFloat = 80.0
++        self.place(self.badge, CGRect(x: (cardWidth - badgeSize) / 2.0, y: y, width: badgeSize, height: badgeSize))
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        self.badgeGradient.frame = self.badge.bounds
++        CATransaction.commit()
++        let animationSize = self.badgeAnimation.update(
++            transition: .immediate,
++            component: AnyComponent(LottieComponent(
++                content: LottieComponent.AppBundleContent(name: self.report.verdict == .danger ? "SessionReviewIcon" : "anim_antispam"),
++                color: .white,
++                startingPosition: .begin
++            )),
++            environment: {},
++            containerSize: CGSize(width: 58.0, height: 58.0)
++        )
++        if let animationView = self.badgeAnimation.view {
++            if animationView.superview == nil {
++                self.badge.addSubview(animationView)
++            }
++            animationView.frame = CGRect(x: (badgeSize - animationSize.width) / 2.0, y: (badgeSize - animationSize.height) / 2.0, width: animationSize.width, height: animationSize.height)
++        }
++        y += badgeSize + 16.0
++
++        let titleHeight = ceil(self.titleLabel.sizeThatFits(CGSize(width: contentWidth, height: .greatestFiniteMagnitude)).height)
++        self.titleLabel.frame = CGRect(x: inner, y: y, width: contentWidth, height: titleHeight)
++        y += titleHeight + 6.0
++        let headlineHeight = ceil(self.headlineLabel.sizeThatFits(CGSize(width: contentWidth, height: .greatestFiniteMagnitude)).height)
++        self.headlineLabel.frame = CGRect(x: inner, y: y, width: contentWidth, height: headlineHeight)
++        y += headlineHeight + 18.0
++
++        // The address panel.
++        let panelInner: CGFloat = 16.0
++        let rowWidth = contentWidth - panelInner * 2.0
++        var panelY: CGFloat = 18.0
++        if self.via != nil {
++            self.viaLabel.frame = CGRect(x: panelInner, y: panelY - 4.0, width: rowWidth, height: 18.0)
++            panelY += 18.0
++        }
++        let rowSize = self.domainRow.layout(maxWidth: rowWidth)
++        self.domainRow.frame = CGRect(x: panelInner + floor((rowWidth - rowSize.width) / 2.0), y: panelY, width: rowSize.width, height: rowSize.height)
++        self.lens.layoutReplica(maxWidth: rowWidth, rowFrame: self.domainRow.frame)
++        panelY += rowSize.height + 14.0
++        if self.revealButton.superview != nil {
++            let title = self.revealButton.title(for: .normal) ?? ""
++            let titleWidth = ceil((title as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 15.0, weight: .semibold)]).width)
++            let width = min(rowWidth, titleWidth + 36.0)
++            self.place(self.revealButton, CGRect(x: panelInner + floor((rowWidth - width) / 2.0), y: panelY - 2.0, width: width, height: 34.0))
++            self.revealSpinner.center = CGPoint(x: panelInner + floor((rowWidth - width) / 2.0) - 16.0, y: panelY + 15.0)
++            panelY += 34.0 + 14.0
++        }
++        if self.report.imitates != nil {
++            let captionSize = self.realCaption.sizeThatFits(CGSize(width: rowWidth, height: 20.0))
++            let realSize = self.realLabel.sizeThatFits(CGSize(width: rowWidth, height: 24.0))
++            let total = captionSize.width + 8.0 + realSize.width
++            let x = panelInner + max(0.0, floor((rowWidth - total) / 2.0))
++            self.realCaption.frame = CGRect(x: x, y: panelY + floor((realSize.height - captionSize.height) / 2.0), width: captionSize.width, height: captionSize.height)
++            self.realLabel.frame = CGRect(x: x + captionSize.width + 8.0, y: panelY, width: min(realSize.width, rowWidth - captionSize.width - 8.0), height: realSize.height)
++            panelY += realSize.height + 14.0
++        }
++        if !self.noteRows.isEmpty {
++            panelY += 2.0
++            for row in self.noteRows {
++                let chipSize = CGSize(width: max(26.0, row.chip.intrinsicContentSize.width + 12.0), height: 26.0)
++                let textHeight = ceil(row.text.sizeThatFits(CGSize(width: rowWidth - chipSize.width - 10.0, height: .greatestFiniteMagnitude)).height)
++                let rowHeight = max(chipSize.height, textHeight)
++                row.chip.frame = CGRect(x: panelInner, y: panelY + floor((rowHeight - chipSize.height) / 2.0), width: chipSize.width, height: chipSize.height)
++                row.text.frame = CGRect(x: panelInner + chipSize.width + 10.0, y: panelY + floor((rowHeight - textHeight) / 2.0), width: rowWidth - chipSize.width - 10.0, height: textHeight)
++                panelY += rowHeight + 8.0
++            }
++            panelY += 6.0
++        }
++        panelY += 4.0
++        self.panel.frame = CGRect(x: inner, y: y, width: contentWidth, height: panelY)
++        y += panelY + 16.0
++
++        for row in self.findingRows {
++            let textHeight = ceil(row.text.sizeThatFits(CGSize(width: contentWidth - 30.0, height: .greatestFiniteMagnitude)).height)
++            row.icon.frame = CGRect(x: inner, y: y, width: 20.0, height: max(20.0, min(textHeight, 20.0)))
++            row.text.frame = CGRect(x: inner + 30.0, y: y, width: contentWidth - 30.0, height: textHeight)
++            y += textHeight + 10.0
++        }
++        if !self.findingRows.isEmpty {
++            y += 4.0
++        }
++
++        let urlHeight = ceil(self.urlLabel.sizeThatFits(CGSize(width: contentWidth, height: 40.0)).height)
++        self.urlLabel.frame = CGRect(x: inner, y: y, width: contentWidth, height: min(urlHeight, 32.0))
++        y += min(urlHeight, 32.0) + 20.0
++
++        self.place(self.primaryButton, CGRect(x: inner, y: y, width: contentWidth, height: 52.0))
++        y += 52.0 + 6.0
++        let halfWidth = floor((contentWidth - 10.0) / 2.0)
++        self.place(self.secondaryButton, CGRect(x: inner, y: y + 4.0, width: halfWidth, height: 46.0))
++        self.place(self.reportButton, CGRect(x: inner + contentWidth - halfWidth, y: y + 4.0, width: halfWidth, height: 46.0))
++        y += 50.0 + max(16.0, self.bottomInset - margin + 4.0)
++
++        let cardFrame = CGRect(x: floor((size.width - cardWidth) / 2.0), y: size.height - margin - y, width: cardWidth, height: y)
++        self.card.bounds = CGRect(origin: .zero, size: cardFrame.size)
++        self.card.center = CGPoint(x: cardFrame.midX, y: cardFrame.midY)
++    }
++
++    // MARK: Motion
++
++    func animateIn(replacing: Bool) {
++        self.layoutIfNeeded()
++        let reduceMotion = UIAccessibility.isReduceMotionEnabled
++        let height = self.card.bounds.height
++        if replacing {
++            self.dimView.alpha = 1.0
++        } else {
++            UIView.animate(withDuration: 0.25) {
++                self.dimView.alpha = 1.0
++            }
++        }
++        (self.badgeAnimation.view as? LottieComponent.View)?.playOnce(delay: reduceMotion ? 0.0 : 0.22)
++        if replacing && !reduceMotion {
++            self.card.alpha = 0.0
++            self.card.transform = CGAffineTransform(translationX: 0.0, y: 50.0).scaledBy(x: 0.96, y: 0.96)
++            UIView.animate(withDuration: 0.6, delay: 0.05, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                self.card.alpha = 1.0
++                self.card.transform = .identity
++            }
++            self.badge.transform = CGAffineTransform(scaleX: 0.5, y: 0.5)
++            UIView.animate(withDuration: 0.7, delay: 0.15, usingSpringWithDamping: 0.55, initialSpringVelocity: 0.0, options: []) {
++                self.badge.transform = .identity
++            }
++        } else if reduceMotion {
++            self.card.alpha = 0.0
++            UIView.animate(withDuration: 0.25) {
++                self.card.alpha = 1.0
++            }
++        } else {
++            self.card.transform = CGAffineTransform(translationX: 0.0, y: height + 20.0)
++            UIView.animate(withDuration: 0.55, delay: 0.0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                self.card.transform = .identity
++            }
++            self.badge.transform = CGAffineTransform(scaleX: 0.5, y: 0.5).rotated(by: -0.35)
++            self.badge.alpha = 0.0
++            UIView.animate(withDuration: 0.7, delay: 0.12, usingSpringWithDamping: 0.55, initialSpringVelocity: 0.0, options: []) {
++                self.badge.transform = .identity
++                self.badge.alpha = 1.0
++            }
++        }
++
++        switch self.report.verdict {
++        case .danger:
++            UINotificationFeedbackGenerator().notificationOccurred(.warning)
++        case .caution:
++            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
++        case .clear:
++            UINotificationFeedbackGenerator().notificationOccurred(.success)
++        }
++
++        // The address types itself in, then the lens reads it.
++        self.domainRow.animateIn(reduceMotion: reduceMotion)
++        if reduceMotion {
++            self.revealAll(animated: false)
++            if let x = self.domainRow.firstMarkedCenterX() {
++                self.lens.center = CGPoint(x: self.domainRow.frame.minX + x, y: self.domainRow.frame.midY)
++                self.lens.update(center: self.lens.center, rowFrame: self.domainRow.frame)
++                UIView.animate(withDuration: 0.25, delay: 0.3) {
++                    self.lens.alpha = 1.0
++                }
++            }
++        } else {
++            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35 + Double(self.report.glyphs.count) * 0.012) { [weak self] in
++                self?.startLensSweep()
++            }
++        }
++    }
++
++    private func startLensSweep() {
++        let row = self.domainRow.frame
++        self.lens.update(center: CGPoint(x: row.minX - 10.0, y: row.midY), rowFrame: row)
++        UIView.animate(withDuration: 0.2) {
++            self.lens.alpha = 1.0
++        }
++        self.lensTargetX = self.domainRow.firstMarkedCenterX().map { row.minX + $0 }
++        self.lensStart = CACurrentMediaTime()
++        let link = CADisplayLink(target: LinkLensWeakTarget(self), selector: #selector(LinkLensWeakTarget.tick))
++        link.add(to: .main, forMode: .common)
++        self.lensLink = link
++    }
++
++    fileprivate func lensTick() {
++        let row = self.domainRow.frame
++        let elapsed = CACurrentMediaTime() - self.lensStart
++        let sweep: Double = min(1.6, max(0.75, Double(row.width) / 260.0))
++        let startX = row.minX - 10.0
++        let endX = row.maxX + 10.0
++        var x: CGFloat
++        var finished = false
++        if elapsed < sweep {
++            let t = CGFloat(elapsed / sweep)
++            let eased = t < 0.5 ? 2.0 * t * t : 1.0 - pow(-2.0 * t + 2.0, 2.0) / 2.0
++            x = startX + (endX - startX) * eased
++        } else if let target = self.lensTargetX {
++            // Back to the first marked letter on a soft spring.
++            let t = CGFloat(min(1.0, (elapsed - sweep) / 0.7))
++            let spring = 1.0 - exp(-6.0 * t) * cos(9.0 * t)
++            x = endX + (target - endX) * spring
++            finished = t >= 1.0
++            if finished {
++                x = target
++            }
++        } else {
++            x = endX
++            finished = true
++        }
++        // A letter changes colour as the lens passes over it.
++        for index in self.domainRow.markedIndices where !self.revealed.contains(index) {
++            if let glyphX = self.domainRow.centerX(of: index), row.minX + glyphX <= x {
++                self.revealed.insert(index)
++                self.domainRow.reveal(index: index, animated: true)
++                self.lens.replicaRow?.reveal(index: index, animated: true)
++                let now = CACurrentMediaTime()
++                if now - self.lastRevealHaptic > 0.07 {
++                    self.lastRevealHaptic = now
++                    UISelectionFeedbackGenerator().selectionChanged()
++                }
++            }
++        }
++        self.lens.update(center: CGPoint(x: x, y: row.midY), rowFrame: row)
++        if finished {
++            self.lensLink?.invalidate()
++            self.lensLink = nil
++            self.revealAll(animated: true)
++            if self.lensTargetX != nil {
++                self.lens.pulse()
++                UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
++                // Hold on the giveaway letter for a moment, then lift away so the whole address reads cleanly.
++                UIView.animate(withDuration: 0.45, delay: 1.3, options: [.curveEaseInOut, .allowUserInteraction], animations: {
++                    self.lens.alpha = 0.0
++                    self.lens.transform = CGAffineTransform(translationX: 0.0, y: -18.0).scaledBy(x: 0.7, y: 0.7)
++                })
++            } else {
++                UIView.animate(withDuration: 0.3) {
++                    self.lens.alpha = 0.0
++                }
++            }
++        }
++    }
++
++    private func revealAll(animated: Bool) {
++        for index in self.domainRow.markedIndices where !self.revealed.contains(index) {
++            self.revealed.insert(index)
++            self.domainRow.reveal(index: index, animated: animated)
++            self.lens.replicaRow?.reveal(index: index, animated: animated)
++        }
++    }
++
++    func animateOut(completion: @escaping () -> Void) {
++        self.lensLink?.invalidate()
++        self.lensLink = nil
++        self.isUserInteractionEnabled = false
++        UIView.animate(withDuration: 0.22) {
++            self.dimView.alpha = 0.0
++        }
++        UIView.animate(withDuration: 0.26, delay: 0.0, options: [.curveEaseIn, .beginFromCurrentState], animations: {
++            self.card.transform = CGAffineTransform(translationX: 0.0, y: self.card.bounds.height + 20.0)
++        }, completion: { _ in
++            completion()
++        })
++    }
++
++    /// Another sheet takes over: its dim is already in place, so this one's goes at once.
++    func handOver() {
++        self.lensLink?.invalidate()
++        self.lensLink = nil
++        self.isUserInteractionEnabled = false
++        self.dimView.alpha = 0.0
++        UIView.animate(withDuration: 0.25, delay: 0.0, options: [.curveEaseIn], animations: {
++            self.card.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
++        })
++    }
++
++    func setRevealing() {
++        self.revealButton.isEnabled = false
++        self.revealButton.setTitle("Checking…", for: .disabled)
++        self.revealSpinner.startAnimating()
++        self.setNeedsLayout()
++    }
++
++    func revealFailed() {
++        self.revealSpinner.stopAnimating()
++        self.revealButton.setTitle("Couldn’t find out", for: .disabled)
++        self.setNeedsLayout()
++        UINotificationFeedbackGenerator().notificationOccurred(.error)
++        let shake = CAKeyframeAnimation(keyPath: "transform.translation.x")
++        shake.values = [0.0, -8.0, 7.0, -5.0, 3.0, 0.0]
++        shake.duration = 0.4
++        self.revealButton.layer.add(shake, forKey: "shake")
++    }
++
++    // MARK: Actions
++
++    @objc private func reportPressed() {
++        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
++        self.action?(.report)
++    }
++
++    @objc private func revealPressed() {
++        UISelectionFeedbackGenerator().selectionChanged()
++        self.action?(.reveal)
++    }
++
++    @objc private func closePressed() {
++        self.action?(.close)
++    }
++
++    @objc private func primaryPressed() {
++        if self.report.verdict > .clear {
++            self.action?(.close)
++        } else {
++            self.action?(.open)
++        }
++    }
++
++    @objc private func secondaryPressed() {
++        if self.report.verdict > .clear {
++            self.action?(.open)
++        } else {
++            self.action?(.copy)
++        }
++    }
++
++    @objc private func cardPanned(_ gesture: UIPanGestureRecognizer) {
++        let translation = gesture.translation(in: self)
++        switch gesture.state {
++        case .changed:
++            let y = translation.y > 0.0 ? translation.y : translation.y * 0.15
++            self.card.transform = CGAffineTransform(translationX: 0.0, y: y)
++            self.dimView.alpha = 1.0 - min(1.0, max(0.0, y) / max(1.0, self.card.bounds.height))
++        case .ended, .cancelled:
++            if translation.y > 120.0 || gesture.velocity(in: self).y > 900.0 {
++                self.action?(.close)
++            } else {
++                UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                    self.card.transform = .identity
++                    self.dimView.alpha = 1.0
++                }
++            }
++        default:
++            break
++        }
++    }
++}
++
++private final class LinkLensWeakTarget: NSObject {
++    weak var view: LinkLensScreenView?
++
++    init(_ view: LinkLensScreenView) {
++        self.view = view
++    }
++
++    @objc func tick() {
++        self.view?.lensTick()
++    }
++}
++
++/// The address, one label per character, so letters can be marked and animated one by one. The site's own name is
++/// bold, what comes before it is dimmed.
++final class LinkLensDomainRow: UIView {
++    private let report: LinkLensReport
++    private let colors: LinkLensColors
++    private let tone: UIColor
++    private var labels: [UILabel] = []
++    private var marks: [Int: UIView] = [:]
++    private var fontSize: CGFloat = 26.0
++    let markedIndices: [Int]
++
++    init(report: LinkLensReport, colors: LinkLensColors) {
++        self.report = report
++        self.colors = colors
++        self.tone = colors.tone(report.verdict)
++        let noted = report.glyphs.enumerated().compactMap { $0.element.note != nil ? $0.offset : nil }
++        let pointsAtRealSite = report.findings.contains(where: {
++            switch $0 {
++            case .brandInFront, .loginPart:
++                return true
++            default:
++                return false
++            }
++        })
++        if noted.isEmpty, pointsAtRealSite, report.registrableDomain.count < report.host.count {
++            // A famous name in front of another site: the site itself is what to look at.
++            self.markedIndices = report.glyphs.enumerated().compactMap { $0.element.isRegistrable ? $0.offset : nil }
++        } else {
++            self.markedIndices = noted
++        }
++        super.init(frame: .zero)
++        self.isUserInteractionEnabled = false
++        for (index, glyph) in report.glyphs.enumerated() {
++            let label = UILabel()
++            label.text = glyph.character
++            label.textColor = glyph.isRegistrable ? colors.text : colors.secondary
++            label.textAlignment = .center
++            if self.markedIndices.contains(index) {
++                let mark = UIView()
++                mark.backgroundColor = self.tone.withAlphaComponent(0.16)
++                mark.layer.cornerRadius = 6.0
++                mark.layer.cornerCurve = .continuous
++                mark.alpha = 0.0
++                self.addSubview(mark)
++                self.marks[index] = mark
++            }
++            self.addSubview(label)
++            self.labels.append(label)
++        }
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    private func font(for index: Int) -> UIFont {
++        let glyph = self.report.glyphs[index]
++        return UIFont.monospacedSystemFont(ofSize: self.fontSize, weight: glyph.isRegistrable ? .semibold : .regular)
++    }
++
++    /// Lays the letters out at the largest size, from 26 down to 13 points, that fits on one line.
++    func layout(maxWidth: CGFloat) -> CGSize {
++        var size: CGFloat = 26.0
++        var widths: [CGFloat] = []
++        var height: CGFloat = 0.0
++        while true {
++            self.fontSize = size
++            widths = self.labels.indices.map { index in
++                let label = self.labels[index]
++                label.font = self.font(for: index)
++                return ceil(label.sizeThatFits(CGSize(width: 200.0, height: 100.0)).width)
++            }
++            height = ceil(UIFont.monospacedSystemFont(ofSize: size, weight: .semibold).lineHeight)
++            if widths.reduce(0.0, +) <= maxWidth || size <= 13.0 {
++                break
++            }
++            size -= 1.0
++        }
++        var x: CGFloat = 0.0
++        for (index, label) in self.labels.enumerated() {
++            let width = widths[index]
++            label.frame = CGRect(x: x, y: 0.0, width: width, height: height)
++            if let mark = self.marks[index] {
++                mark.frame = CGRect(x: x - 2.0, y: 1.0, width: width + 4.0, height: height - 2.0)
++            }
++            x += width
++        }
++        return CGSize(width: min(x, maxWidth), height: height)
++    }
++
++    func centerX(of index: Int) -> CGFloat? {
++        guard index < self.labels.count else {
++            return nil
++        }
++        return self.labels[index].frame.midX
++    }
++
++    /// Where the lens parks: on the first marked letter, or the middle of a marked run such as the real site's name.
++    func firstMarkedCenterX() -> CGFloat? {
++        guard let first = self.markedIndices.first, let firstX = self.centerX(of: first) else {
++            return nil
++        }
++        var last = first
++        while self.markedIndices.contains(last + 1) {
++            last += 1
++        }
++        guard last > first, let lastX = self.centerX(of: last) else {
++            return firstX
++        }
++        return (firstX + lastX) / 2.0
++    }
++
++    func reveal(index: Int, animated: Bool) {
++        guard index < self.labels.count, let mark = self.marks[index] else {
++            return
++        }
++        let label = self.labels[index]
++        let changes = {
++            mark.alpha = 1.0
++            label.textColor = self.tone
++        }
++        if animated {
++            UIView.transition(with: label, duration: 0.2, options: .transitionCrossDissolve, animations: changes)
++            mark.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
++            UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.55, initialSpringVelocity: 0.0, options: []) {
++                mark.transform = .identity
++            }
++        } else {
++            changes()
++        }
++    }
++
++    func animateIn(reduceMotion: Bool) {
++        guard !reduceMotion else {
++            return
++        }
++        for (index, label) in self.labels.enumerated() {
++            label.alpha = 0.0
++            label.transform = CGAffineTransform(translationX: 0.0, y: 6.0)
++            UIView.animate(withDuration: 0.35, delay: 0.25 + Double(index) * 0.012, options: [.curveEaseOut]) {
++                label.alpha = 1.0
++                label.transform = .identity
++            }
++        }
++    }
++}
++
++/// A round lens that shows the address under it 1.8 times larger.
++final class LinkLensMagnifier: UIView {
++    private let clip = UIView()
++    private let ring = UIView()
++    private let handle = UIView()
++    private(set) var replicaRow: LinkLensDomainRow?
++    private var replicaRowSize = CGSize()
++    private let diameter: CGFloat = 60.0
++    private let zoom: CGFloat = 1.6
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.isUserInteractionEnabled = false
++        self.bounds = CGRect(x: 0.0, y: 0.0, width: self.diameter, height: self.diameter)
++        self.clip.frame = self.bounds
++        self.clip.layer.cornerRadius = self.diameter / 2.0
++        self.clip.clipsToBounds = true
++        self.addSubview(self.clip)
++        self.ring.frame = self.bounds
++        self.ring.layer.cornerRadius = self.diameter / 2.0
++        self.ring.layer.borderWidth = 2.5
++        self.ring.isUserInteractionEnabled = false
++        self.addSubview(self.ring)
++        self.layer.shadowColor = UIColor.black.cgColor
++        self.layer.shadowOpacity = 0.18
++        self.layer.shadowRadius = 8.0
++        self.layer.shadowOffset = CGSize(width: 0.0, height: 3.0)
++        self.handle.bounds = CGRect(x: 0.0, y: 0.0, width: 6.0, height: 16.0)
++        self.handle.layer.cornerRadius = 3.0
++        self.handle.center = CGPoint(x: self.diameter * 0.5 + cos(.pi / 4.0) * (self.diameter * 0.5 + 6.0), y: self.diameter * 0.5 + sin(.pi / 4.0) * (self.diameter * 0.5 + 6.0))
++        self.handle.transform = CGAffineTransform(rotationAngle: -.pi / 4.0)
++        self.addSubview(self.handle)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    func configure(replica: LinkLensDomainRow, colors: LinkLensColors) {
++        self.replicaRow = replica
++        self.clip.backgroundColor = colors.panel
++        self.clip.addSubview(replica)
++        self.ring.layer.borderColor = colors.secondary.withAlphaComponent(0.55).cgColor
++        self.handle.backgroundColor = colors.secondary.withAlphaComponent(0.55)
++    }
++
++    func layoutReplica(maxWidth: CGFloat, rowFrame: CGRect) {
++        guard let replica = self.replicaRow else {
++            return
++        }
++        self.replicaRowSize = replica.layout(maxWidth: maxWidth)
++        replica.bounds = CGRect(origin: .zero, size: self.replicaRowSize)
++        self.update(center: self.center, rowFrame: rowFrame)
++    }
++
++    /// Moves the lens; the copy inside is scaled about the lens's centre so the letter under it stays under it.
++    func update(center: CGPoint, rowFrame: CGRect) {
++        self.center = center
++        guard let replica = self.replicaRow else {
++            return
++        }
++        // Where the row's origin sits relative to the lens's centre, scaled.
++        let offsetX = (rowFrame.minX - center.x) * self.zoom
++        let offsetY = (rowFrame.minY - center.y) * self.zoom
++        replica.transform = CGAffineTransform(scaleX: self.zoom, y: self.zoom)
++        replica.center = CGPoint(
++            x: self.diameter / 2.0 + offsetX + self.replicaRowSize.width * self.zoom / 2.0,
++            y: self.diameter / 2.0 + offsetY + self.replicaRowSize.height * self.zoom / 2.0
++        )
++    }
++
++    func pulse() {
++        UIView.animate(withDuration: 0.16, delay: 0.0, options: [.curveEaseOut]) {
++            self.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
++        } completion: { _ in
++            UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.45, initialSpringVelocity: 0.0, options: []) {
++                self.transform = .identity
++            }
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensUnshortener.swift b/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensUnshortener.swift
+new file mode 100644
+index 00000000..856f5946
+--- /dev/null
++++ b/submodules/TelegramUI/Components/LinkLensScreen/Sources/LinkLensUnshortener.swift
+@@ -0,0 +1,77 @@
++import Foundation
++import LinkLens
++
++/// Finds where a short link leads without opening it: asks the shortener for its redirect (a HEAD request, redirects
++/// not followed, no cookies) and stops at the first address that is not another shortener. Only runs when the person
++/// taps "Show where it goes".
++final class LinkLensUnshortener: NSObject, URLSessionTaskDelegate {
++    private var session: URLSession?
++    private var completion: ((String?) -> Void)?
++    private let maxHops = 5
++
++    func resolve(_ url: String, completion: @escaping (String?) -> Void) {
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.httpShouldSetCookies = false
++        configuration.httpCookieAcceptPolicy = .never
++        configuration.timeoutIntervalForRequest = 8.0
++        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
++        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
++        self.completion = completion
++
++        let start = url.contains("://") ? url : "https://" + url
++        guard let startUrl = URL(string: start) else {
++            self.finish(nil)
++            return
++        }
++        self.step(startUrl, hop: 0, method: "HEAD")
++    }
++
++    func cancel() {
++        self.completion = nil
++        self.session?.invalidateAndCancel()
++        self.session = nil
++    }
++
++    private func step(_ url: URL, hop: Int, method: String) {
++        guard let session = self.session else {
++            return
++        }
++        var request = URLRequest(url: url)
++        request.httpMethod = method
++        session.dataTask(with: request) { [weak self] _, response, _ in
++            guard let self else {
++                return
++            }
++            guard let response = response as? HTTPURLResponse else {
++                self.finish(hop > 0 ? url.absoluteString : nil)
++                return
++            }
++            if (300 ..< 400).contains(response.statusCode), let location = response.value(forHTTPHeaderField: "Location"), let next = URL(string: location, relativeTo: url)?.absoluteURL {
++                let isShortener = analyzeLink(next.absoluteString, reportedSites: [])?.findings.contains(.shortener) ?? false
++                if isShortener && hop + 1 < self.maxHops {
++                    self.step(next, hop: hop + 1, method: "HEAD")
++                } else {
++                    self.finish(next.absoluteString)
++                }
++            } else if method == "HEAD" && (response.statusCode == 405 || response.statusCode == 403) {
++                // Some shorteners only answer GET.
++                self.step(url, hop: hop, method: "GET")
++            } else {
++                self.finish(hop > 0 ? url.absoluteString : nil)
++            }
++        }.resume()
++    }
++
++    private func finish(_ result: String?) {
++        let completion = self.completion
++        self.completion = nil
++        self.session?.finishTasksAndInvalidate()
++        self.session = nil
++        completion?(result)
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
++        // Never follow: the redirect's address is all that is wanted.
++        completionHandler(nil)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/OpenUserGeneratedUrl/BUILD b/submodules/TelegramUI/Components/OpenUserGeneratedUrl/BUILD
+index 524bf142..5958b40e 100644
+--- a/submodules/TelegramUI/Components/OpenUserGeneratedUrl/BUILD
++++ b/submodules/TelegramUI/Components/OpenUserGeneratedUrl/BUILD
+@@ -22,6 +22,9 @@ swift_library(
+         "//submodules/TelegramUI/Components/AlertComponent/AlertCheckComponent",
+         "//submodules/TelegramUI/Components/AlertComponent/AlertWebpagePreviewComponent",
+         "//submodules/UrlHandling",
++        "//submodules/LinkLens",
++        "//submodules/UndoUI",
++        "//submodules/TelegramUI/Components/LinkLensScreen",
+     ],
+     visibility = [
+         "//visibility:public",
+diff --git a/submodules/TelegramUI/Components/OpenUserGeneratedUrl/Sources/OpenUserGeneratedUrl.swift b/submodules/TelegramUI/Components/OpenUserGeneratedUrl/Sources/OpenUserGeneratedUrl.swift
+index 49d182a3..ceced874 100644
+--- a/submodules/TelegramUI/Components/OpenUserGeneratedUrl/Sources/OpenUserGeneratedUrl.swift
++++ b/submodules/TelegramUI/Components/OpenUserGeneratedUrl/Sources/OpenUserGeneratedUrl.swift
+@@ -12,6 +12,31 @@ import AlertComponent
+ import AlertCheckComponent
+ import AlertWebpagePreviewComponent
+ import UrlHandling
++import LinkLens
++import LinkLensScreen
++import UndoUI
++
++/// Report from Link Lens: the site is remembered on the device so Link Lens always warns about it, and a link that
++/// came in a message from someone else opens Telegram's own report flow for that message.
++public func linkLensReportSite(context: AccountContext, presentationData: PresentationData, report: LinkLensReport, messageId: EngineMessage.Id?, present: @escaping (ViewController) -> Void) {
++    // A short link's own service and Telegram's and other official sites are never blocked as a whole.
++    let blocksSite = !report.findings.contains(.shortener) && !linkLensIsOfficialSite(report.registrableDomain) && !report.registrableDomain.hasSuffix(":")
++    if blocksSite {
++        LinkLensMemory.markReported(report.registrableDomain)
++    }
++    if let messageId {
++        context.sharedContext.makeContentReportScreen(context: context, subject: .messages([messageId]), forceDark: false, present: { controller in
++            if let navigationController = context.sharedContext.mainWindow?.viewController as? NavigationController {
++                navigationController.pushViewController(controller)
++            } else {
++                present(controller)
++            }
++        }, completion: {}, requestSelectMessages: nil)
++    } else {
++        let text = blocksSite ? "Link Lens will always warn you about \(report.registrableDomain)." : "Official sites and short link services can’t be flagged as a whole."
++        present(UndoOverlayController(presentationData: presentationData, content: .universal(animation: "anim_antispam", scale: 0.066, colors: [:], title: blocksSite ? "Site flagged" : nil, text: text, customUndoText: nil, timeout: nil), elevatedLayout: false, action: { _ in return false }))
++    }
++}
+ 
+ public func openUserGeneratedUrl(
+     context: AccountContext,
+@@ -28,7 +53,9 @@ public func openUserGeneratedUrl(
+     progress: Promise<Bool>? = nil,
+     alertDisplayUpdated: ((ViewController?) -> Void)? = nil,
+     concealedAlertOption: OpenUserGeneratedUrlConcealedAlertOption? = nil,
+-    fullUrl: Bool = false
++    fullUrl: Bool = false,
++    linkLensMessageId: EngineMessage.Id? = nil,
++    linkLensPresentToast: ((ViewController) -> Void)? = nil
+ ) -> Disposable {
+     var concealed = concealed
+ 
+@@ -115,6 +142,28 @@ public func openUserGeneratedUrl(
+         }
+     }
+ 
++    // Link Lens: a link that looks like something it is not gets a closer look before it opens. Links with nothing
++    // suspicious keep the usual flow, including the prompt for a link whose text differs from its address.
++    if !skipConcealedAlert, let report = analyzeLink(url, textDiffers: concealed && loginPartUrl == nil), report.verdict >= .caution {
++        let disposable = MetaDisposable()
++        let controller = LinkLensScreen(presentationData: presentationData, report: report, mode: .warning, open: {
++            if let loginPartUrl {
++                noteLoginPartConfirmed(loginPartUrl)
++            }
++            disposable.set(openImpl())
++        }, copy: { address in
++            UIPasteboard.general.string = address
++        }, reportSite: { report in
++            linkLensReportSite(context: context, presentationData: presentationData, report: report, messageId: linkLensMessageId, present: linkLensPresentToast ?? present)
++        })
++        controller.onDismiss = {
++            alertDisplayUpdated?(nil)
++        }
++        present(controller)
++        alertDisplayUpdated?(controller)
++        return disposable
++    }
++
+     if concealed && !skipConcealedAlert {
+         // For a login part the prompt shows the host the link really opens. The external-URL opener asks about such
+         // a link as well, so accepting it here tells the opener it has been confirmed.
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenLinkContextMenu.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenLinkContextMenu.swift
+index 6bdd8051..0e979fc6 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenLinkContextMenu.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenLinkContextMenu.swift
+@@ -16,6 +16,10 @@ import TelegramUIPreferences
+ import UrlEscaping
+ import UrlWhitelist
+ import OpenInExternalAppUI
++import LinkLens
++import LinkLensScreen
++import OpenUserGeneratedUrl
++import AppBundle
+ import SafariServices
+ import TelegramPresentationData
+ 
+@@ -109,7 +113,38 @@ private func chatLinkContextMenuOpenMode(context: AccountContext, url: String) -
+     }
+ }
+ 
++/// A message Link Lens's Report can send to Telegram: one someone else sent, outside Saved Messages. Reporting your
++/// own message is refused by the server, so those only flag the site on the device.
++func linkLensReportableMessageId(_ message: EngineMessage, accountPeerId: EnginePeer.Id) -> EngineMessage.Id? {
++    if message.id.peerId == accountPeerId || !message.flags.contains(.Incoming) || message.author?.id == accountPeerId {
++        return nil
++    }
++    return message.id
++}
++
+ extension ChatControllerImpl {
++    /// Link Lens for a link the user asked about: a clear link can be opened or copied, a suspicious one opened anyway.
++    func presentLinkLens(report: LinkLensReport, url: String, copyText: String, reportMessageId: EngineMessage.Id?) {
++        let controller = LinkLensScreen(presentationData: self.presentationData, report: report, mode: .inspect, open: { [weak self] in
++            self?.openUrl(url, concealed: false, skipConcealedAlert: true)
++        }, copy: { [weak self] address in
++            guard let self else {
++                return
++            }
++            UIPasteboard.general.string = address == report.url ? copyText : address
++            self.present(UndoOverlayController(presentationData: self.presentationData, content: .copy(text: self.presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .current)
++        }, reportSite: { [weak self] report in
++            guard let self else {
++                return
++            }
++            linkLensReportSite(context: self.context, presentationData: self.presentationData, report: report, messageId: reportMessageId, present: { [weak self] controller in
++                self?.present(controller, in: .current)
++            })
++        })
++        self.chatDisplayNode.dismissInput()
++        self.present(controller, in: .window(.root))
++    }
++
+     private func presentOpenLinkConfirmation(_ url: String, target: ChatLinkReverseOpenTarget) {
+         var exceptionAdded = false
+         let disposable = self.context.sharedContext.openUserGeneratedUrl(
+@@ -396,6 +431,19 @@ extension ChatControllerImpl {
+                 }))
+             )
+ 
++            if let report = analyzeLink(url) {
++                items.append(
++                    .action(ContextMenuActionItem(text: "Check Link", icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Search"), color: theme.contextMenu.primaryColor) }, action: { [weak self] _, f in
++                        f(.default)
++
++                        guard let self else {
++                            return
++                        }
++                        self.presentLinkLens(report: report, url: url, copyText: cleanUrl, reportMessageId: linkLensReportableMessageId(EngineMessage(message), accountPeerId: self.context.account.peerId))
++                    }))
++                )
++            }
++
+             if canAddToReadingList {
+                 items.append(
+                     .action(ContextMenuActionItem(text: self.presentationData.strings.Conversation_AddToReadingList, icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadingList"), color: theme.contextMenu.primaryColor) }, action: { _, f in
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index f32b3c16..a309775b 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -10306,7 +10306,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+                 self?.present(c, in: .window(.root))
+             }, openResolved: { [weak self] resolved in
+                 self?.openResolved(result: resolved, sourceMessageId: message?.id, progress: progress, forceExternal: forceExternal, concealed: concealed, commit: commit)
+-            }, progress: progress, alertDisplayUpdated: alertDisplayUpdated, concealedAlertOption: nil, fullUrl: fullUrl)
++            }, progress: progress, alertDisplayUpdated: alertDisplayUpdated, concealedAlertOption: nil, fullUrl: fullUrl, linkLensMessageId: message.flatMap { linkLensReportableMessageId(EngineMessage($0), accountPeerId: self.context.account.peerId) }, linkLensPresentToast: { [weak self] c in
++                self?.present(c, in: .current)
++            })
+             self.navigationActionDisposable.set(disposable)
+         }, performAction: true)
+     }
